@@ -1,18 +1,36 @@
 use automerge::transaction::Transactable;
-use autosurgeon::{Hydrate, Reconcile};
+use autosurgeon::{Hydrate, Reconcile, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
+#[serde(from = "UserSummaryJson")]
 pub struct UserSummary {
     /// Unique identifier for the user.
-    pub id: String,
+    pub id: Text,
     /// The user's chosen username, if set.
-    pub username: Option<String>,
+    pub username: Option<Text>,
     /// The user's display name, if set.
-    pub display_name: Option<String>,
+    pub display_name: Option<Text>,
+}
+
+#[derive(Deserialize)]
+struct UserSummaryJson {
+    id: String,
+    username: Option<String>,
+    display_name: Option<String>,
+}
+
+impl From<UserSummaryJson> for UserSummary {
+    fn from(json: UserSummaryJson) -> Self {
+        UserSummary {
+            id: Text::from(json.id),
+            username: json.username.map(Text::from),
+            display_name: json.display_name.map(Text::from),
+        }
+    }
 }
 
 #[derive(
@@ -41,17 +59,39 @@ pub struct PermissionInfo {
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
+#[serde(from = "DocInfoJson")]
 pub struct DocInfo {
     /// The name of the document.
-    pub name: String,
+    pub name: Text,
     /// The type of the document (e.g., "notebook", "theory").
-    pub type_name: String,
+    pub type_name: Text,
     /// All permissions on this document (users and public).
     pub permissions: Vec<PermissionInfo>,
     /// When this document was created (timestamp in milliseconds).
     pub created_at: i64,
     /// When this document was deleted, if applicable (timestamp in milliseconds).
     pub deleted_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct DocInfoJson {
+    name: String,
+    type_name: String,
+    permissions: Vec<PermissionInfo>,
+    created_at: i64,
+    deleted_at: Option<i64>,
+}
+
+impl From<DocInfoJson> for DocInfo {
+    fn from(json: DocInfoJson) -> Self {
+        DocInfo {
+            name: Text::from(json.name),
+            type_name: Text::from(json.type_name),
+            permissions: json.permissions,
+            created_at: json.created_at,
+            deleted_at: json.deleted_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
@@ -69,7 +109,8 @@ fn insert_value_into_map<'a>(
 ) -> Result<(), automerge::AutomergeError> {
     match value {
         Value::String(s) => {
-            tx.put(parent, key, s.as_str())?;
+            let text_id = tx.put_object(parent, key, automerge::ObjType::Text)?;
+            tx.splice_text(&text_id, 0, 0, s.as_str())?;
         }
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -109,7 +150,8 @@ fn insert_value_into_list<'a>(
 ) -> Result<(), automerge::AutomergeError> {
     match value {
         Value::String(s) => {
-            tx.insert(parent, index, s.as_str())?;
+            let text_id = tx.insert_object(parent, index, automerge::ObjType::Text)?;
+            tx.splice_text(&text_id, 0, 0, s.as_str())?;
         }
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -176,7 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Comparing autosurgeon vs custom automerge_json approach ===\n");
 
     // Test 1: Autosurgeon approach
-    println!("--- Test 1: Autosurgeon (typed structs) ---");
+    println!("--- Test 1: Autosurgeon ---");
     let user_state: UserState = serde_json::from_str(&json_str)?;
     println!(
         "Loaded user state with {} documents",
