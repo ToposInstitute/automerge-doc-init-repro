@@ -1,5 +1,7 @@
+use automerge::transaction::Transactable;
 use autosurgeon::{Hydrate, Reconcile};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -58,31 +60,182 @@ pub struct UserState {
     pub documents: HashMap<String, DocInfo>,
 }
 
+/// Insert a JSON value into a map property.
+fn insert_value_into_map<'a>(
+    tx: &mut automerge::transaction::Transaction<'a>,
+    parent: &automerge::ObjId,
+    key: &str,
+    value: &Value,
+) -> Result<(), automerge::AutomergeError> {
+    match value {
+        Value::String(s) => {
+            tx.put(parent, key, s.as_str())?;
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                tx.put(parent, key, i)?;
+            } else if let Some(f) = n.as_f64() {
+                tx.put(parent, key, f)?;
+            }
+        }
+        Value::Bool(b) => {
+            tx.put(parent, key, *b)?;
+        }
+        Value::Null => {
+            tx.put(parent, key, ())?;
+        }
+        Value::Object(map) => {
+            let obj_id = tx.put_object(parent, key, automerge::ObjType::Map)?;
+            for (nested_key, nested_val) in map {
+                insert_value_into_map(tx, &obj_id, nested_key.as_str(), nested_val)?;
+            }
+        }
+        Value::Array(arr) => {
+            let list_id = tx.put_object(parent, key, automerge::ObjType::List)?;
+            for (i, item) in arr.iter().enumerate() {
+                insert_value_into_list(tx, &list_id, i, item)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Insert a JSON value into a list at index.
+fn insert_value_into_list<'a>(
+    tx: &mut automerge::transaction::Transaction<'a>,
+    parent: &automerge::ObjId,
+    index: usize,
+    value: &Value,
+) -> Result<(), automerge::AutomergeError> {
+    match value {
+        Value::String(s) => {
+            tx.insert(parent, index, s.as_str())?;
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                tx.insert(parent, index, i)?;
+            } else if let Some(f) = n.as_f64() {
+                tx.insert(parent, index, f)?;
+            }
+        }
+        Value::Bool(b) => {
+            tx.insert(parent, index, *b)?;
+        }
+        Value::Null => {
+            tx.insert(parent, index, ())?;
+        }
+        Value::Object(map) => {
+            let obj_id = tx.insert_object(parent, index, automerge::ObjType::Map)?;
+            for (nested_key, nested_val) in map {
+                insert_value_into_map(tx, &obj_id, nested_key.as_str(), nested_val)?;
+            }
+        }
+        Value::Array(arr) => {
+            let list_id = tx.insert_object(parent, index, automerge::ObjType::List)?;
+            for (i, item) in arr.iter().enumerate() {
+                insert_value_into_list(tx, &list_id, i, item)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Populate an automerge document from a JSON value.
+fn populate_automerge_from_json<'a>(
+    tx: &mut automerge::transaction::Transaction<'a>,
+    obj_id: &automerge::ObjId,
+    value: &Value,
+) -> Result<(), automerge::AutomergeError> {
+    let Value::Object(map) = value else {
+        let value_type = match value {
+            Value::Null => "Null",
+            Value::Bool(_) => "Bool",
+            Value::Number(_) => "Number",
+            Value::String(_) => "String",
+            Value::Array(_) => "Array",
+            Value::Object(_) => unreachable!(),
+        };
+
+        return Err(automerge::AutomergeError::InvalidValueType {
+            expected: "Object".to_string(),
+            unexpected: format!("{} as document root", value_type),
+        });
+    };
+
+    for (key, val) in map {
+        insert_value_into_map(tx, obj_id, key.as_str(), val)?;
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Read the JSON file
     let json_str = std::fs::read_to_string("src/example.json")?;
-    let user_state: UserState = serde_json::from_str(&json_str)?;
 
+    println!("=== Comparing autosurgeon vs custom automerge_json approach ===\n");
+
+    // Test 1: Autosurgeon approach
+    println!("--- Test 1: Autosurgeon (typed structs) ---");
+    let user_state: UserState = serde_json::from_str(&json_str)?;
     println!(
         "Loaded user state with {} documents",
         user_state.documents.len()
     );
 
-    // Create Automerge document and time the reconcile operation
-    let mut doc = automerge::Automerge::new();
-
+    let mut doc1 = automerge::Automerge::new();
     let start = Instant::now();
-    let result = doc.transact(|tx| autosurgeon::reconcile(tx, user_state));
-    let duration = start.elapsed();
+    let result = doc1.transact(|tx| autosurgeon::reconcile(tx, user_state));
+    let duration1 = start.elapsed();
 
     match result {
         Ok(_) => {
-            println!("Reconcile took: {:?}", duration);
+            println!(
+                "✓ Autosurgeon reconcile took: {:?} ({} ms)",
+                duration1,
+                duration1.as_millis()
+            );
         }
         Err(e) => {
-            eprintln!("Error during reconcile: {:?}", e);
+            eprintln!("✗ Error during autosurgeon reconcile: {:?}", e);
             std::process::exit(1);
         }
+    }
+
+    // Test 2: Custom automerge_json approach
+    println!("\n--- Test 2: Custom automerge_json ---");
+    let json_value: Value = serde_json::from_str(&json_str)?;
+
+    let mut doc2 = automerge::Automerge::new();
+    let start = Instant::now();
+    let result =
+        doc2.transact(|tx| populate_automerge_from_json(tx, &automerge::ROOT, &json_value));
+    let duration2 = start.elapsed();
+
+    match result {
+        Ok(_) => {
+            println!(
+                "✓ Custom automerge_json took: {:?} ({} ms)",
+                duration2,
+                duration2.as_millis()
+            );
+        }
+        Err(e) => {
+            eprintln!("✗ Error during custom automerge_json insertion: {:?}", e);
+            std::process::exit(1);
+        }
+    }
+
+    // Comparison
+    println!("\n=== Performance Comparison ===");
+    println!("Autosurgeon:          {} ms", duration1.as_millis());
+    println!("Custom automerge_json: {} ms", duration2.as_millis());
+
+    let speedup = duration1.as_secs_f64() / duration2.as_secs_f64();
+    if speedup > 1.0 {
+        println!("Custom automerge_json is {:.2}x faster", speedup);
+    } else {
+        println!("Autosurgeon is {:.2}x faster", 1.0 / speedup);
     }
 
     Ok(())
