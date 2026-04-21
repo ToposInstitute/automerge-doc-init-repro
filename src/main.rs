@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// User profile / known-user info, mirroring backend `UserInfo`.
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
@@ -293,14 +293,90 @@ fn populate_automerge_from_json<'a>(
     Ok(())
 }
 
+/// Build a populated in-memory automerge doc from a UserState.
+/// No save/reload — just an initial reconcile into a fresh doc.
+fn build_populated_doc(state: &UserState) -> automerge::Automerge {
+    let mut doc = automerge::Automerge::new();
+    doc.transact(|tx| autosurgeon::reconcile(tx, state))
+        .expect("initial reconcile must succeed");
+    doc
+}
+
+/// Deterministic small mutation: rename one doc, add a depends_on entry, add one known_user.
+/// Picks the lexicographically-minimum doc id so results are stable across runs
+/// (HashMap iteration order is not).
+fn small_mutation(state: &mut UserState) {
+    if let Some(id) = state.documents.keys().min().cloned() {
+        let doc = state.documents.get_mut(&id).unwrap();
+        let mut s = doc.name.as_str().to_string();
+        s.push_str(" (edited)");
+        doc.name = Text::from(s);
+        doc.depends_on.push(RelationInfo {
+            ref_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            relation_type: "benchmark-added".to_string(),
+        });
+    }
+    state.known_users.insert(
+        "bench-user".to_string(),
+        UserInfo {
+            username: Some(Text::from("bench")),
+            display_name: Some(Text::from("Bench User")),
+        },
+    );
+}
+
+/// Deterministic large mutation: touch every document's name and current_snapshot_updated_at.
+fn large_mutation(state: &mut UserState) {
+    for doc in state.documents.values_mut() {
+        let mut s = doc.name.as_str().to_string();
+        s.push('*');
+        doc.name = Text::from(s);
+        doc.current_snapshot_updated_at = doc.current_snapshot_updated_at.saturating_add(1);
+    }
+}
+
+/// Summary of multiple timed runs.
+struct BenchResult {
+    min: Duration,
+    mean: Duration,
+    /// Size in bytes of the changes produced by the reconcile in the first run.
+    /// `None` when the scenario doesn't have a "before heads" (e.g. empty-doc insertion)
+    /// or when change-bytes aren't meaningful.
+    change_bytes: Option<usize>,
+}
+
+impl BenchResult {
+    fn from_runs(runs: &[(Duration, Option<usize>)]) -> Self {
+        assert!(!runs.is_empty());
+        let min = runs.iter().map(|(d, _)| *d).min().unwrap();
+        let total: Duration = runs.iter().map(|(d, _)| *d).sum();
+        let mean = total / (runs.len() as u32);
+        // Use the first run's change_bytes (should be deterministic across runs for our scenarios).
+        let change_bytes = runs[0].1;
+        Self { min, mean, change_bytes }
+    }
+}
+
+/// Run `op` N times and aggregate results.
+fn best_of_n<F>(n: usize, mut op: F) -> BenchResult
+where
+    F: FnMut() -> (Duration, Option<usize>),
+{
+    let mut runs = Vec::with_capacity(n);
+    for _ in 0..n {
+        runs.push(op());
+    }
+    BenchResult::from_runs(&runs)
+}
+
+const ITERATIONS: usize = 3;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Read the JSON file
     let json_str = std::fs::read_to_string("src/example.json")?;
 
-    println!("=== Comparing autosurgeon vs custom automerge_json approach ===\n");
+    println!("=== Comparing reconcile scenarios (best-of-{}) ===\n", ITERATIONS);
 
-    // Test 1: Autosurgeon approach
-    println!("--- Test 1: Autosurgeon ---");
     let user_state: UserState = serde_json::from_str(&json_str)?;
     println!(
         "Loaded user state: {} documents, {} known users",
@@ -308,60 +384,128 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         user_state.known_users.len(),
     );
 
-    let mut doc1 = automerge::Automerge::new();
-    let start = Instant::now();
-    let result = doc1.transact(|tx| autosurgeon::reconcile(tx, user_state));
-    let duration1 = start.elapsed();
+    // Diagnostic: size of a populated doc.
+    let populated_sample = build_populated_doc(&user_state);
+    let populated_bytes = populated_sample.save().len();
+    println!(
+        "Populated doc save() size: {} bytes ({:.2} KiB)\n",
+        populated_bytes,
+        populated_bytes as f64 / 1024.0,
+    );
+    drop(populated_sample);
 
-    match result {
-        Ok(_) => {
-            println!(
-                "✓ Autosurgeon reconcile took: {:?} ({} ms)",
-                duration1,
-                duration1.as_millis()
-            );
-        }
-        Err(e) => {
-            eprintln!("✗ Error during autosurgeon reconcile: {:?}", e);
-            std::process::exit(1);
-        }
-    }
+    // -------- Scenario 1: autosurgeon into an empty doc --------
+    println!("--- Scenario 1: autosurgeon reconcile (empty doc) ---");
+    let s1 = best_of_n(ITERATIONS, || {
+        let state = user_state.clone();
+        let mut doc = automerge::Automerge::new();
+        let start = Instant::now();
+        doc.transact(|tx| autosurgeon::reconcile(tx, state))
+            .expect("reconcile");
+        (start.elapsed(), None)
+    });
+    println!("  min  {} ms | mean {} ms", s1.min.as_millis(), s1.mean.as_millis());
 
-    // Test 2: Custom automerge_json approach
-    println!("\n--- Test 2: Custom automerge_json ---");
+    // -------- Scenario 2: custom automerge_json into an empty doc --------
+    println!("\n--- Scenario 2: custom automerge_json (empty doc) ---");
     let json_value: Value = serde_json::from_str(&json_str)?;
+    let s2 = best_of_n(ITERATIONS, || {
+        let mut doc = automerge::Automerge::new();
+        let start = Instant::now();
+        doc.transact(|tx| populate_automerge_from_json(tx, &automerge::ROOT, &json_value))
+            .expect("populate");
+        (start.elapsed(), None)
+    });
+    println!("  min  {} ms | mean {} ms", s2.min.as_millis(), s2.mean.as_millis());
 
-    let mut doc2 = automerge::Automerge::new();
-    let start = Instant::now();
-    let result =
-        doc2.transact(|tx| populate_automerge_from_json(tx, &automerge::ROOT, &json_value));
-    let duration2 = start.elapsed();
+    // -------- Scenario 3: autosurgeon into a populated doc, identical state (no-op reconcile) --------
+    println!("\n--- Scenario 3: autosurgeon reconcile (populated doc, no-op) ---");
+    let s3 = best_of_n(ITERATIONS, || {
+        let mut doc = build_populated_doc(&user_state);
+        let heads_before = doc.get_heads();
+        let state = user_state.clone();
+        let start = Instant::now();
+        doc.transact(|tx| autosurgeon::reconcile(tx, state))
+            .expect("reconcile");
+        let elapsed = start.elapsed();
+        let change_bytes = doc.save_after(&heads_before).len();
+        (elapsed, Some(change_bytes))
+    });
+    println!(
+        "  min  {} ms | mean {} ms | change bytes: {}",
+        s3.min.as_millis(),
+        s3.mean.as_millis(),
+        s3.change_bytes.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
+    );
 
-    match result {
-        Ok(_) => {
-            println!(
-                "✓ Custom automerge_json took: {:?} ({} ms)",
-                duration2,
-                duration2.as_millis()
-            );
-        }
-        Err(e) => {
-            eprintln!("✗ Error during custom automerge_json insertion: {:?}", e);
-            std::process::exit(1);
-        }
+    // -------- Scenario 4: autosurgeon into a populated doc, small mutation --------
+    println!("\n--- Scenario 4: autosurgeon reconcile (populated doc, small mutation) ---");
+    let s4 = best_of_n(ITERATIONS, || {
+        let mut doc = build_populated_doc(&user_state);
+        let heads_before = doc.get_heads();
+        let mut mutated = user_state.clone();
+        small_mutation(&mut mutated);
+        let start = Instant::now();
+        doc.transact(|tx| autosurgeon::reconcile(tx, mutated))
+            .expect("reconcile");
+        let elapsed = start.elapsed();
+        let change_bytes = doc.save_after(&heads_before).len();
+        (elapsed, Some(change_bytes))
+    });
+    println!(
+        "  min  {} ms | mean {} ms | change bytes: {}",
+        s4.min.as_millis(),
+        s4.mean.as_millis(),
+        s4.change_bytes.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
+    );
+
+    // -------- Scenario 5: autosurgeon into a populated doc, large mutation --------
+    println!("\n--- Scenario 5: autosurgeon reconcile (populated doc, large mutation) ---");
+    let s5 = best_of_n(ITERATIONS, || {
+        let mut doc = build_populated_doc(&user_state);
+        let heads_before = doc.get_heads();
+        let mut mutated = user_state.clone();
+        large_mutation(&mut mutated);
+        let start = Instant::now();
+        doc.transact(|tx| autosurgeon::reconcile(tx, mutated))
+            .expect("reconcile");
+        let elapsed = start.elapsed();
+        let change_bytes = doc.save_after(&heads_before).len();
+        (elapsed, Some(change_bytes))
+    });
+    println!(
+        "  min  {} ms | mean {} ms | change bytes: {}",
+        s5.min.as_millis(),
+        s5.mean.as_millis(),
+        s5.change_bytes.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
+    );
+
+    // -------- Summary table --------
+    println!("\n=== Summary (best-of-{}) ===", ITERATIONS);
+    println!(
+        "{:<52} {:>10} {:>10} {:>14}",
+        "Scenario", "min (ms)", "mean (ms)", "change bytes",
+    );
+    let rows: &[(&str, &BenchResult)] = &[
+        ("autosurgeon empty doc", &s1),
+        ("custom automerge_json empty doc", &s2),
+        ("autosurgeon populated (no-op)", &s3),
+        ("autosurgeon populated (small mutation)", &s4),
+        ("autosurgeon populated (large mutation)", &s5),
+    ];
+    for (name, r) in rows {
+        println!(
+            "{:<52} {:>10} {:>10} {:>14}",
+            name,
+            r.min.as_millis(),
+            r.mean.as_millis(),
+            r.change_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "-".into()),
+        );
     }
 
-    // Comparison
-    println!("\n=== Performance Comparison ===");
-    println!("Autosurgeon:          {} ms", duration1.as_millis());
-    println!("Custom automerge_json: {} ms", duration2.as_millis());
-
-    let speedup = duration1.as_secs_f64() / duration2.as_secs_f64();
-    if speedup > 1.0 {
-        println!("Custom automerge_json is {:.2}x faster", speedup);
-    } else {
-        println!("Autosurgeon is {:.2}x faster", 1.0 / speedup);
-    }
+    println!("\nPopulated doc save() size: {} bytes", populated_bytes);
 
     Ok(())
 }
