@@ -1,32 +1,29 @@
 use automerge::transaction::Transactable;
 use autosurgeon::{Hydrate, Reconcile, Text};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// User profile / known-user info, mirroring backend `UserInfo`.
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
-#[serde(from = "UserSummaryJson")]
-pub struct UserSummary {
-    /// Unique identifier for the user.
-    pub id: Text,
-    /// The user's chosen username, if set.
+#[serde(from = "UserInfoJson")]
+pub struct UserInfo {
     pub username: Option<Text>,
-    /// The user's display name, if set.
     pub display_name: Option<Text>,
 }
 
 #[derive(Deserialize)]
-struct UserSummaryJson {
-    id: String,
+struct UserInfoJson {
     username: Option<String>,
+    #[serde(rename = "displayName")]
     display_name: Option<String>,
 }
 
-impl From<UserSummaryJson> for UserSummary {
-    fn from(json: UserSummaryJson) -> Self {
-        UserSummary {
-            id: Text::from(json.id),
+impl From<UserInfoJson> for UserInfo {
+    fn from(json: UserInfoJson) -> Self {
+        UserInfo {
             username: json.username.map(Text::from),
             display_name: json.display_name.map(Text::from),
         }
@@ -37,49 +34,108 @@ impl From<UserSummaryJson> for UserSummary {
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Reconcile, Hydrate,
 )]
 pub enum PermissionLevel {
-    /// Read-only access to the document.
     Read,
-    /// Read and write access to the document.
     Write,
-    /// Read, write, and manage access to the document.
     Maintain,
-    /// Full ownership of the document.
     Own,
 }
 
-/// A single permission entry for a document in user state.
-///
-/// Represents one user's (or the public "anyone") permission level on a document.
+/// A single permission entry. `user` is the subject user-id string,
+/// or `None` for the public "anyone" permission.
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
 pub struct PermissionInfo {
-    /// The user this permission applies to, or `None` for the public "anyone" permission.
-    pub user: Option<UserSummary>,
-    /// The permission level granted.
+    pub user: Option<String>,
     pub level: PermissionLevel,
+}
+
+/// Relationship between two documents.
+#[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
+#[serde(from = "RelationInfoJson")]
+pub struct RelationInfo {
+    pub ref_id: String,
+    pub relation_type: String,
+}
+
+#[derive(Deserialize)]
+struct RelationInfoJson {
+    #[serde(rename = "refId")]
+    ref_id: String,
+    #[serde(rename = "relationType")]
+    relation_type: String,
+}
+
+impl From<RelationInfoJson> for RelationInfo {
+    fn from(json: RelationInfoJson) -> Self {
+        RelationInfo {
+            ref_id: json.ref_id,
+            relation_type: json.relation_type,
+        }
+    }
+}
+
+/// Lightweight snapshot metadata.
+#[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
+#[serde(from = "SnapshotInfoJson")]
+pub struct SnapshotInfo {
+    pub parent: Option<i32>,
+    pub created_at: i64,
+    pub heads: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotInfoJson {
+    parent: Option<i32>,
+    #[serde(rename = "createdAt")]
+    created_at: DateTime<Utc>,
+    heads: Vec<String>,
+}
+
+impl From<SnapshotInfoJson> for SnapshotInfo {
+    fn from(json: SnapshotInfoJson) -> Self {
+        SnapshotInfo {
+            parent: json.parent,
+            created_at: json.created_at.timestamp_millis(),
+            heads: json.heads,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
 #[serde(from = "DocInfoJson")]
 pub struct DocInfo {
-    /// The name of the document.
     pub name: Text,
-    /// The type of the document (e.g., "notebook", "theory").
     pub type_name: Text,
-    /// All permissions on this document (users and public).
+    pub theory: Option<String>,
     pub permissions: Vec<PermissionInfo>,
-    /// When this document was created (timestamp in milliseconds).
     pub created_at: i64,
-    /// When this document was deleted, if applicable (timestamp in milliseconds).
     pub deleted_at: Option<i64>,
+    pub current_snapshot_updated_at: i64,
+    pub current_snapshot: i32,
+    pub snapshots: HashMap<String, SnapshotInfo>,
+    pub depends_on: Vec<RelationInfo>,
+    pub used_by: Vec<RelationInfo>,
 }
 
 #[derive(Deserialize)]
 struct DocInfoJson {
     name: String,
+    #[serde(rename = "typeName")]
     type_name: String,
+    theory: Option<String>,
     permissions: Vec<PermissionInfo>,
-    created_at: i64,
-    deleted_at: Option<i64>,
+    #[serde(rename = "createdAt")]
+    created_at: DateTime<Utc>,
+    #[serde(rename = "deletedAt")]
+    deleted_at: Option<DateTime<Utc>>,
+    #[serde(rename = "currentSnapshotUpdatedAt")]
+    current_snapshot_updated_at: DateTime<Utc>,
+    #[serde(rename = "currentSnapshot")]
+    current_snapshot: i32,
+    snapshots: HashMap<String, SnapshotInfo>,
+    #[serde(rename = "dependsOn")]
+    depends_on: Vec<RelationInfo>,
+    #[serde(rename = "usedBy")]
+    used_by: Vec<RelationInfo>,
 }
 
 impl From<DocInfoJson> for DocInfo {
@@ -87,17 +143,43 @@ impl From<DocInfoJson> for DocInfo {
         DocInfo {
             name: Text::from(json.name),
             type_name: Text::from(json.type_name),
+            theory: json.theory,
             permissions: json.permissions,
-            created_at: json.created_at,
-            deleted_at: json.deleted_at,
+            created_at: json.created_at.timestamp_millis(),
+            deleted_at: json.deleted_at.map(|d| d.timestamp_millis()),
+            current_snapshot_updated_at: json.current_snapshot_updated_at.timestamp_millis(),
+            current_snapshot: json.current_snapshot,
+            snapshots: json.snapshots,
+            depends_on: json.depends_on,
+            used_by: json.used_by,
         }
     }
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, Deserialize)]
+#[serde(from = "UserStateJson")]
 pub struct UserState {
-    /// The document refs accessible to the user, keyed by ref UUID string.
+    pub profile: UserInfo,
+    pub known_users: HashMap<String, UserInfo>,
     pub documents: HashMap<String, DocInfo>,
+}
+
+#[derive(Deserialize)]
+struct UserStateJson {
+    profile: UserInfo,
+    #[serde(rename = "knownUsers")]
+    known_users: HashMap<String, UserInfo>,
+    documents: HashMap<String, DocInfo>,
+}
+
+impl From<UserStateJson> for UserState {
+    fn from(json: UserStateJson) -> Self {
+        UserState {
+            profile: json.profile,
+            known_users: json.known_users,
+            documents: json.documents,
+        }
+    }
 }
 
 /// Insert a JSON value into a map property.
@@ -221,8 +303,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- Test 1: Autosurgeon ---");
     let user_state: UserState = serde_json::from_str(&json_str)?;
     println!(
-        "Loaded user state with {} documents",
-        user_state.documents.len()
+        "Loaded user state: {} documents, {} known users",
+        user_state.documents.len(),
+        user_state.known_users.len(),
     );
 
     let mut doc1 = automerge::Automerge::new();
