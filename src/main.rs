@@ -1,3 +1,4 @@
+use automerge::ReadDoc;
 use automerge::transaction::Transactable;
 use autosurgeon::{Hydrate, Reconcile, Text};
 use chrono::{DateTime, Utc};
@@ -480,6 +481,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         s5.change_bytes.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
     );
 
+    // -------- Scenario 6: populated doc -> delete all root keys -> reconcile same state --------
+    //
+    // Motivation: the no-op reconcile in scenario 3 still produces ~240 kB of changes.
+    // If we first wipe the root object and then reconcile the identical state, autosurgeon
+    // has nothing to diff against at the root, so it should effectively rebuild from scratch
+    // — letting us compare "rebuild after reset" vs "reconcile into an empty fresh doc".
+    println!("\n--- Scenario 6: delete all root keys, then reconcile (populated doc) ---");
+    let s6 = best_of_n(ITERATIONS, || {
+        let mut doc = build_populated_doc(&user_state);
+        // Delete every root-level key in its own transaction, so the reconcile
+        // call below is what we measure.
+        let root_keys: Vec<String> = doc.keys(&automerge::ROOT).collect();
+        doc.transact(|tx| -> Result<(), automerge::AutomergeError> {
+            for key in &root_keys {
+                tx.delete(&automerge::ROOT, key.as_str())?;
+            }
+            Ok(())
+        })
+        .expect("delete root keys");
+        let heads_before = doc.get_heads();
+        let state = user_state.clone();
+        let start = Instant::now();
+        doc.transact(|tx| autosurgeon::reconcile(tx, state))
+            .expect("reconcile");
+        let elapsed = start.elapsed();
+        let change_bytes = doc.save_after(&heads_before).len();
+        (elapsed, Some(change_bytes))
+    });
+    println!(
+        "  min  {} ms | mean {} ms | change bytes: {}",
+        s6.min.as_millis(),
+        s6.mean.as_millis(),
+        s6.change_bytes.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
+    );
+
     // -------- Summary table --------
     println!("\n=== Summary (best-of-{}) ===", ITERATIONS);
     println!(
@@ -492,6 +528,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("autosurgeon populated (no-op)", &s3),
         ("autosurgeon populated (small mutation)", &s4),
         ("autosurgeon populated (large mutation)", &s5),
+        ("autosurgeon populated (delete root + reconcile)", &s6),
     ];
     for (name, r) in rows {
         println!(
